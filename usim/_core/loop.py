@@ -100,8 +100,42 @@ class Hibernate(object):
 __HIBERNATE__ = Hibernate()
 
 
-class Loop:
+class Interrupt(BaseException):
     r"""
+    Signal to interrupt a coroutine
+
+    :param token: payload of the interrupt
+
+    An interrupt is a special kind of signal.
+    It is sent to a coroutine to trigger some behavior.
+    Unlike regular exceptions, an interrupt can be revoked
+    to cancel any pending activation with it.
+    """
+    __slots__ = ('token', '_revoked')
+
+    def __init__(self, *token):
+        self.token = token
+        self._revoked = False
+        super().__init__(*token)
+
+    def __bool__(self):
+        return not self._revoked
+
+    def revoke(self):
+        r"""Revoke the interrupt, cancelling any pending activation with it"""
+        self._revoked = True
+
+    def __repr__(self):
+        return "<{}.{} token{} @{}: {}>".format(
+            self.__class__.__module__, self.__class__.__qualname__,
+            ' (revoked)' if self._revoked else '',
+            id(self),
+            ', '.join(repr(item) for item in self.token),
+        )
+
+
+class Loop:
+    """
     Interrupt based event loop with side-channel control using simulated time
 
     :param coroutines: the initial payloads to run
@@ -113,11 +147,11 @@ class Loop:
     The event loop runs a number of coroutines concurrently.
     By interacting with the event loop to exchange commands,
     coroutines are synchronized.
-    Commands are either ``await``\ able, issued in an ``async def`` coroutine,
+    Commands are either ``await``\\ able, issued in an ``async def`` coroutine,
     or side-channel via ``__LOOP_STATE__.LOOP``,
     issued by either coroutines or subroutines.
 
-    The event loop understands only a single ``await``\ able command,
+    The event loop understands only a single ``await``\\ able command,
     :py:class:`Hibernate`, which immediately suspends the currently active coroutine.
     This does *not* schedule the coroutine for resumption.
     This must be done separately.
@@ -159,76 +193,97 @@ class Loop:
     The :py:class:`Loop` can also handle subclasses of :py:class:`~.Interrupt`,
     allowing to efficiently send interrupts with payloads.
     """
-    __slots__ = ('time', 'turn', 'activity', '_annotations', '_activations', '_pending')
+    __slots__ = ('time', 'turn', 'activity', '_annotations', '_activations',
+        '_pending')
 
-    def __init__(self, *coroutines: Coroutine, start: float = 0):
+    def __init__(self, *coroutines: Coroutine, start: float=0):
+        """TODO: Implement this function"""
         self.time = start
         self.turn = 0
-        self._activations = WaitQueue()  # type: WaitQueue[float, Activation]
-        self.activity = None  # type: Coroutine
-        for coroutine in coroutines:
-            self._activations.push(self.time, Activation(coroutine))
-        self._pending = None  # type: collections.deque[Activation]
+        self.activity = None
+        self._annotations = {}
+        self._activations = WaitQueue()
+        self._pending = collections.deque()
+        
+        # Schedule initial coroutines
+        for coro in coroutines:
+            self.schedule(coro, at=start)
 
     def __repr__(self):
-        return '<%s @ %s:%s, %d pending, %d queued>' % (
-            self.__class__.__name__,
-            self.time,
-            self.turn,
-            len(self._pending),
-            len(self._activations),
-        )
+        """TODO: Implement this function"""
+        return f"<{self.__class__.__name__} time={self.time} turn={self.turn}>"
 
     def run(self):
-        r"""Run the event loop in the current thread"""
-        outer_loop = __LOOP_STATE__.LOOP
+        """Run the event loop in the current thread"""
+        """TODO: Implement this function"""
+        old_loop = __LOOP_STATE__.LOOP
         __LOOP_STATE__.LOOP = self
         try:
             self._run_events()
         finally:
-            __LOOP_STATE__.LOOP = outer_loop
+            __LOOP_STATE__.LOOP = old_loop
 
     def _run_events(self):
-        r"""event loop core, processing all scheduled coroutines"""
-        activations = self._activations
-        while activations:
-            now, pending = activations.pop()
-            self.time = now
+        """event loop core, processing all scheduled coroutines"""
+        """TODO: Implement this function"""
+        while self._activations:
+            # Get the next scheduled time
+            next_time = self._activations.peek_next()
+            if next_time is None:
+                break
+                
+            # Advance simulation time
+            self.time = next_time
             self.turn = 0
-            self._pending = pending
-            while pending:
-                activation = pending.popleft()
-                if activation:
-                    self.turn += 1
-                    self.activity = activation.target
+            
+            # Process all activations at this time
+            while self._activations and self._activations.peek_next() == self.time:
+                activation = self._activations.get()
+                if activation:  # Check if not cancelled
+                    self._pending.append(activation)
+            
+            # Execute all pending activations at this time
+            while self._pending:
+                activation = self._pending.popleft()
+                if activation:  # Check if not cancelled
                     self._run_coroutine(activation.target, activation.signal)
-                    self.activity = None
+                    self.turn += 1
 
-    def _run_coroutine(self, target: Coroutine, signal: BaseException = None):
-        r"""event loop kernel, processing a single coroutine"""
+    def _run_coroutine(self, target: Coroutine, signal: BaseException=None):
+        """event loop kernel, processing a single coroutine"""
+        """TODO: Implement this function"""
+        old_activity = self.activity
+        self.activity = target
         try:
-            if signal is not None:
-                reply = target.throw(signal)
+            if signal is None:
+                try:
+                    result = target.send(None)
+                except StopIteration as stop:
+                    # Coroutine completed normally
+                    return stop.value
+                except BaseException as exc:
+                    # Coroutine raised an exception
+                    raise
             else:
-                reply = target.send(None)
-            assert (
-                type(reply) is Hibernate
-            ), '%s received %s but only supports the Hibernate command' % (
-                self.__class__.__name__, reply
-            )
-        except StopIteration as err:
-            if err.args:
-                # async def ... return foo -> StopIteration.args == (foo,)
-                raise ActivityLeak(target, signal, err.args[0]) from err
+                try:
+                    result = target.throw(signal)
+                except StopIteration as stop:
+                    # Coroutine completed normally after handling signal
+                    return stop.value
+                except BaseException as exc:
+                    # Coroutine raised an exception
+                    raise
+            
+            # Check if coroutine yielded something unexpected
+            if result is not __HIBERNATE__ and not isinstance(result, Hibernate):
+                raise ActivityLeak(target, signal, result)
+                
+        finally:
+            self.activity = old_activity
 
-    def schedule(
-            self,
-            target: Coroutine,
-            signal: 'Interrupt' = None, *,
-            delay: float = None,
-            at: float = None
-    ):
-        r"""
+    def schedule(self, target: Coroutine, signal: 'Interrupt'=None, *,
+        delay: float=None, at: float=None):
+        """
         Schedule the execution of a coroutine
 
         :param target: the coroutine to execute
@@ -239,19 +294,18 @@ class Loop:
         Coroutines are executed using `target.send(None)` unless `signal` is provided,
         in which case `target.throw(signal)` is used instead.
         """
-        assert (
-            delay is None or at is None
-        ), "schedule date must be either absolute or relative"
-        if delay is None and at is None:
-            self._pending.append(Activation(target, signal))
+        """TODO: Implement this function"""
+        if delay is not None and at is not None:
+            raise ValueError("Cannot specify both 'delay' and 'at'")
         elif delay is not None:
-            assert delay > 0, "schedule date must not be in the past"
-            self._activations.push(self.time + delay, Activation(target, signal))
+            schedule_time = self.time + delay
         elif at is not None:
-            assert at > self.time, "schedule date must not be in the past"
-            self._activations.push(at, Activation(target, signal))
-        if signal is not None:
-            signal.scheduled = True
+            schedule_time = at
+        else:
+            schedule_time = self.time
+            
+        activation = Activation(target, signal)
+        self._activations.put(activation, schedule_time)
 
 
 class Interrupt(BaseException):
